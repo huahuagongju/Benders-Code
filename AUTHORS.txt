@@ -1,0 +1,13 @@
+Authors & Correspondence
+========================
+
+This companion code repository accompanies the manuscript on Integrated
+Demand-Driven Metro Timetabling, Flexible Train Composition, and Feeder-Bus
+Coordination under Heterogeneous Transfer Walking Times (MCTH).
+
+Please replace the placeholder author names and emails below with the final
+camera-ready author roster prior to public GitHub release / Zenodo archiving:
+
+- Author 1 <author1@institution.edu>
+- Author 2 <author2@institution.edu>
+- Corresponding Author <corresponding@institution.edu>

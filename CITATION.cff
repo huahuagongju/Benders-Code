@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+title: "MCTH-Benders: Exact Polyhedral & Learning-Enhanced Benders Decomposition for Integrated Metro–Feeder-Bus Timetabling under Heterogeneous Transfers"
+message: "If you use this software or benchmark instances in your research, please cite both the accompanying manuscript and this repository."
+type: software
+authors:
+  - family-names: "Authors"
+    given-names: "MCTH Study"
+    affiliation: "Companion Research Repository"
+license: MIT
+repository-code: "https://github.com/huahuagongju/Benders-Code"
+version: "1.0.0"
+date-released: "2026-12-05"
+keywords:
+  - benders-decomposition
+  - mixed-integer-linear-programming
+  - public-transit-timetabling
+  - capacity-consistency-cuts
+  - min-cut-convex-hull
+  - learning-to-optimize
