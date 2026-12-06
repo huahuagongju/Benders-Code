@@ -1,20 +1,19 @@
-"""Modular Single-Tree & Two-Phase Branch-and-Benders-Cut Solver (Sections 4.1–4.3).
+"""Modular Single-Tree & Zero-Rebuild Two-Phase Branch-and-Benders-Cut Solver (Chapter 4).
 
 Clean textbook architecture uniting every component in Chapter 4 of the manuscript:
-  - Section 4.1: Partial Benders Decomposition (hub passengers in MP; UP/DOWN non-hub
-                 Queue-Flow LP subproblems solved in-place inside `cbLazy`).
-  - Generalizable Reformulations:
-      (1) Compact Queue-Flow State Reformulation (`mcth.models.queue_flow`)
-      (2) Dispatch-Path DAG & Exact Waiting Epigraph (`mcth.models.dispatch_dag`)
-  - Flagship Innovation 1 (Section 4.2): Capacity-Consistency Valid Inequalities
-      (`mcth.cuts.capacity_consistency`: exact [SEP] + implementation convex-hull overflow tightening)
-  - Flagship Innovation 2 (Theorem 4.5): Exact Conditional Feeder-Bus Optimization
-      (`mcth.cuts.conditional_bus`: exact min-cut / DP projected-bus Benders + PerRel_LB)
-  - Section 4.3 Accelerations:
+  - Section 4.1: Partial Benders Decomposition + Compact Queue-Flow Reformulation
+                 (`mcth.models.queue_flow`: O(|O_r|T) subproblems solved in-place via `cbLazy`).
+  - Section 4.2: Flagship Innovation 1 — Capacity-Consistency Valid Inequalities
+                 (`mcth.cuts.capacity_consistency`: exact [SEP] + convex-hull overflow tightening).
+  - Section 4.3: Waiting-Time Lower-Bound Valid Inequalities (Proposition 3)
+                 (`mcth.models.dispatch_dag`: continuous consecutive-departure path flow).
+  - Theorem 4.5: Flagship Innovation 2 — Exact Conditional Feeder-Bus Optimization
+                 (`mcth.cuts.conditional_bus`: exact min-cut / DP projected-bus Benders + PerRel_LB).
+  - Acceleration Modules:
       - Heavy-direction embedding into MP (leaves only 1 direction subproblem)
       - First-Segment Relaxation strengthening (Prop. 4.1)
-      - PyTorch MLP initial feasible solution generator (Section 4.3.2)
-      - PyTorch Logistic Regression Two-Phase variable reduction (Section 4.3.3)
+      - Offline-trained PyTorch MLP fast top-K initial feasible solution generator
+      - Offline-trained PyTorch Logistic Regression Zero-Rebuild Two-Phase variable reduction
 """
 
 from __future__ import annotations
@@ -35,10 +34,15 @@ from mcth.cuts.conditional_bus import precompute_per_release_bounds, solve_condi
 from mcth.cuts.first_segment import add_first_segment_strengthening
 from mcth.data import Instance, SolveConfig, SolveResult, direction, segments, train_operating_cost
 from mcth.learning.likelihood_reduction import (
+    PretrainedLearningBundle,
     VariableLikelihoodModel,
     build_metro_variable_features,
 )
-from mcth.learning.mlp_initializer import train_and_select_initial_solution
+from mcth.learning.mlp_initializer import (
+    CandidateRankingMLP,
+    select_initial_solution_fast,
+    train_and_select_initial_solution,
+)
 from mcth.models.dispatch_dag import DispatchDAG, add_dispatch_dag
 from mcth.models.monolithic import _status_str, build_bus_block
 from mcth.models.queue_flow import QueueFlowBlock, QueueFlowSubproblem, add_queue_flow_block
@@ -65,12 +69,12 @@ def _solve_benders_core(
     config: SolveConfig,
     project_bus: bool,
     initial_rail: dict[int, int] | None,
-    phase1_cuts: list[tuple[str, float, list[tuple[int, float]], list[tuple[tuple[int, int, int], float]]]],
-    fixed_zero_x: set[tuple[int, int]] | None,
     time_budget: float,
-    record_cuts: bool = False,
-) -> tuple[SolveResult, list, bool]:
-    """Build and solve one Benders Master Problem (used by both single-phase and two-phase runs)."""
+    lr_model: VariableLikelihoodModel | None = None,
+    two_phase: bool = False,
+    initial_bus: dict[str, list[int]] | None = None,
+) -> tuple[SolveResult, bool, dict]:
+    """Build the Master Problem ONCE and solve (either single-phase or zero-rebuild two-phase)."""
     t0 = perf_counter()
     deadline = t0 + time_budget
     H = instance.horizon
@@ -81,7 +85,6 @@ def _solve_benders_core(
     op_w, me_w, bu_w = config.weights
     tf = instance.transfer_fraction
 
-    # Determine which non-hub directions stay in subproblems vs embedded in MP (Section 4.3)
     embedded_dir: str | None = instance.heavy_direction() if config.embed_heavy_direction else None
     sp_sides: tuple[str, ...] = tuple(s for s in ("UP", "DOWN") if s != embedded_dir)
 
@@ -93,12 +96,13 @@ def _solve_benders_core(
     )
     summary = instance.demand_summary()
 
-    # Precompute Theorem 4.5 per-release bus bounds whenever bus projection or strengthening is active
     c_min_bus, c_max_bus, max_bus_T = (
         precompute_per_release_bounds(instance, config.holding, bu_w, config.use_mean_walking)
         if config.use_conditional_bus_projection
         else ({}, {}, 0)
     )
+
+    phase_meta: dict = {}
 
     with gp.Model("mcth_benders_mp") as model:
         model.Params.OutputFlag = 1 if config.verbose else 0
@@ -122,11 +126,6 @@ def _solve_benders_core(
                 name=f"fleet_{t}",
             )
 
-        # Apply Phase-1 temporary variable fixings if provided (Section 4.3.3, Eq. eq:lr-fix-x)
-        if fixed_zero_x:
-            for (t, n) in fixed_zero_x:
-                x[t, n].UB = 0.0
-
         # 2. Waiting-Time Lower-Bound Valid Inequalities (Proposition 3) + exact implementation tightening
         dag: DispatchDAG | None = None
         if config.use_dispatch_dag:
@@ -148,7 +147,6 @@ def _solve_benders_core(
             hub_Q_by_t[t].append(qv)
 
         if dag is not None:
-            # Per-period form of Proposition 3 on hub queues (compact on pruned DAG)
             arcs_spanning: list[list[tuple[int, gp.Var]]] = [[] for _ in range(H)]
             for (a, b), av in dag.arcs.items():
                 for t in range(max(0, a + 1), b):
@@ -171,7 +169,7 @@ def _solve_benders_core(
                 name="dag_hub_wait_lb",
             )
 
-        # 4. Optional Heavy-Direction Embedding in MP (Section 4.3)
+        # 4. Optional Heavy-Direction Embedding in MP
         emb_qf: QueueFlowBlock | None = None
         if emb_records:
             emb_qf = add_queue_flow_block(model, instance, emb_records, y_dispatch=y, prefix=f"emb_{embedded_dir}")
@@ -196,7 +194,6 @@ def _solve_benders_core(
                     theta["DOWN"] >= me_w * gp.quicksum(dag.W_nh_dn(a, b) * v for (a, b), v in dag.arcs.items()),
                     name="dag_theta_dn",
                 )
-            # Exact implementation tightening: link scalar overflow proxy ov[t, s] to waiting bounds
             for s in range(2 * S):
                 if dag.seg_prefix[s][H] <= 1e-12:
                     continue
@@ -240,22 +237,7 @@ def _solve_benders_core(
                 name="thm45_per_release_lb",
             )
 
-        # 9. Replay any globally valid Benders cuts saved from Phase 1 (Section 4.3.3)
-        for kind, const_val, x_terms, hb_terms in phase1_cuts:
-            expr = gp.LinExpr(const_val)
-            for t_c, coeff in x_terms:
-                for n in range(1, max_cars + 1):
-                    expr.addTerms(coeff * cap * n, x[t_c, n])
-            for hb_key, coeff in hb_terms:
-                expr.addTerms(coeff, hub_qf.board[hb_key])
-            if kind == "OPT_UP" and "UP" in theta:
-                model.addConstr(theta["UP"] >= expr)
-            elif kind == "OPT_DOWN" and "DOWN" in theta:
-                model.addConstr(theta["DOWN"] >= expr)
-            elif kind == "FEAS":
-                model.addConstr(expr >= 0.0)
-
-        # 10. Objective
+        # 9. Objective
         op_cost = gp.quicksum(train_operating_cost(n, cap) * var for (_t, n), var in x.items())
         emb_wait_cost = me_w * emb_qf.wait_expr if emb_qf is not None else 0.0
         theta_sum = gp.quicksum(theta.values()) if theta else 0.0
@@ -265,35 +247,51 @@ def _solve_benders_core(
         )
         model.update()
 
-        # Optional Headway-Clique [SEP] CC separation (Section 4.2) at root LP of exact phase
-        if config.use_capacity_consistency and emb_qf is not None and embedded_dir is not None and not fixed_zero_x:
+        # Optional Headway-Clique [SEP] CC separation when heavy direction is embedded in MP
+        if config.use_capacity_consistency and emb_qf is not None and embedded_dir is not None:
             orig_vtypes = [(v, v.VType) for v in model.getVars() if v.VType != GRB.CONTINUOUS]
             for v, _ in orig_vtypes:
                 v.VType = GRB.CONTINUOUS
             model.optimize()
             if model.Status == GRB.OPTIMAL:
                 clq_specs = separate_headway_clique_cc(
-                    model,
-                    instance,
-                    config,
-                    x,
-                    emb_qf,
-                    sides=(embedded_dir,),
-                    max_rounds=1,
-                    min_viol=2.0,
-                    max_cuts_per_round=25,
+                    model, instance, config, x, emb_qf, sides=(embedded_dir,), max_rounds=1, min_viol=2.0
                 )
                 cc_cuts_added += len(clq_specs)
             for v, vt in orig_vtypes:
                 v.VType = vt
             model.update()
 
-        # Supply initial incumbent warm-start (from MLP or Phase 1)
-        if initial_rail is not None:
+        # Helper to apply complete MIPStart (x, y, DAG path zeta, and binary bus z if present)
+        def _apply_warm_start(
+            rail_sched: dict[int, int] | None,
+            bus_sched: dict[str, list[int]] | None = None,
+        ) -> None:
+            if not rail_sched:
+                return
             for (t, n), v in x.items():
-                v.Start = 1.0 if initial_rail.get(t) == n else 0.0
+                v.Start = 1.0 if rail_sched.get(t) == n else 0.0
+            for t, v in y.items():
+                v.Start = 1.0 if t in rail_sched else 0.0
+            if dag is not None:
+                sorted_ticks = sorted(rail_sched.keys())
+                active_arcs: set[tuple[int, int]] = set()
+                prev = -1
+                for tick in sorted_ticks:
+                    active_arcs.add((prev, tick))
+                    prev = tick
+                if all(arc in dag.arcs for arc in active_arcs):
+                    for arc, av in dag.arcs.items():
+                        av.Start = 1.0 if arc in active_arcs else 0.0
+            if bus_sched and not use_bus_proj:
+                for line, trips in z_vars.items():
+                    dep_list = bus_sched.get(line)
+                    if dep_list and len(dep_list) == len(trips):
+                        for tr_dict, dep_t in zip(trips, dep_list):
+                            for t_cand, zv in tr_dict.items():
+                                zv.Start = 1.0 if t_cand == dep_t else 0.0
 
-        # 11. Build reusable direction LP subproblems and run single-tree Branch-and-Benders-Cut
+        # 10. Build reusable direction LP subproblems and single-tree callback
         subs = {side: QueueFlowSubproblem(instance, side, me_w, seed=config.seed) for side in sp_sides}
         hub_by_ts: dict[tuple[int, int], list[tuple[tuple[int, int, int], gp.Var]]] = defaultdict(list)
         for (o, d, t), bv in hub_qf.board.items():
@@ -320,8 +318,10 @@ def _solve_benders_core(
 
         benders_cuts = 0
         bus_cuts = 0
-        saved_cuts: list = []
         hub_overflow_detected = False
+        # Globally valid cuts recorded during Phase 1 for zero-rebuild permanent transfer to Phase 2
+        recording_phase1 = False
+        phase1_global_cuts: list[tuple[gp.LinExpr, str, float]] = []
 
         need_cb = bool(sp_sides) or use_bus_proj
         if need_cb:
@@ -352,41 +352,30 @@ def _solve_benders_core(
                 if st == "OPTIMAL" and val is not None and duals is not None:
                     if th_map[side] < val - 1e-5:
                         expr = gp.LinExpr(val)
-                        const_acc = val
-                        x_rec: list[tuple[int, float]] = []
-                        hb_rec: list[tuple[tuple[int, int, int], float]] = []
                         for (t, k_bvs), r0, pi in zip(info_list, rhs_vals, duals):
                             if abs(pi) > 1e-12:
                                 expr.addConstant(-pi * r0)
-                                const_acc -= pi * r0
-                                x_rec.append((t, pi))
                                 for n in range(1, max_cars + 1):
                                     expr.addTerms(pi * cap * n, x[t, n])
-                                for k_hb, bv in k_bvs:
+                                for _k_hb, bv in k_bvs:
                                     expr.addTerms(-pi, bv)
-                                    hb_rec.append((k_hb, -pi))
                         m.cbLazy(theta[side] >= expr)
                         benders_cuts += 1
-                        if record_cuts:
-                            saved_cuts.append((f"OPT_{side}", const_acc, x_rec, hb_rec))
+                        if recording_phase1:
+                            phase1_global_cuts.append((theta[side] - expr, ">=", 0.0))
                 elif st == "INFEASIBLE" and val is not None and duals is not None:
-                    expr = gp.LinExpr()
-                    const_acc = -val
-                    x_rec = []
-                    hb_rec = []
+                    expr = gp.LinExpr(-val)
                     for (t, k_bvs), r0, fd in zip(info_list, rhs_vals, duals):
                         if abs(fd) > 1e-12:
-                            const_acc -= fd * r0
-                            x_rec.append((t, fd))
+                            expr.addConstant(-fd * r0)
                             for n in range(1, max_cars + 1):
                                 expr.addTerms(fd * cap * n, x[t, n])
-                            for k_hb, bv in k_bvs:
+                            for _k_hb, bv in k_bvs:
                                 expr.addTerms(-fd, bv)
-                                hb_rec.append((k_hb, -fd))
-                    m.cbLazy(expr + const_acc >= 0.0)
+                    m.cbLazy(expr >= 0.0)
                     benders_cuts += 1
-                    if record_cuts:
-                        saved_cuts.append(("FEAS", const_acc, x_rec, hb_rec))
+                    if recording_phase1:
+                        phase1_global_cuts.append((expr, ">=", 0.0))
 
             # (b) Exact Theorem 4.5 Projected-Bus Lazy Cut
             if use_bus_proj:
@@ -409,10 +398,6 @@ def _solve_benders_core(
                     active_p = [(a, b, av) for ((a, b), av), val in zip(arc_items, av_vals) if val > 0.5]
                     used_mc = len(bus_sol.used_mincut_lines) > 0
 
-                    # Exact globally valid Lipschitz cut for ANY hub_Q >= 0:
-                    # For each active arc (a, b) and side s:
-                    #   bar_R = tf * (D_s(a, b) + ov_in), where ov_in = max(0, bar_B_s - D_s(a, b)).
-                    #   (bar_R - R)_+ <= tf * min(D_s, bar_B_s) * (1 - av) + tf * sum Q_hub[b] + tf * ov_in.
                     rhs_cut = gp.LinExpr(v_bus_exact)
                     rhs_at_sol = v_bus_exact
                     q_b_vals = {
@@ -438,15 +423,90 @@ def _solve_benders_core(
                     if rhs_at_sol > th_b_val + 1e-4:
                         m.cbLazy(theta_bus >= rhs_cut)
                         bus_cuts += 1
-                    # Note: if rhs_at_sol <= th_b_val (due to large hub_Q > 0 on an exploratory
-                    # incumbent), we do NOT add an invalid cut and do NOT prematurely terminate;
-                    # exactness is certified post-solve by checking theta_bus.X vs V_bus*(R).
 
             if perf_counter() >= deadline:
                 m.terminate()
 
-        model.Params.TimeLimit = max(0.05, deadline - perf_counter())
         try:
+            # 11. Zero-Rebuild Two-Phase Execution (Module 2: Likelihood Variable Reduction)
+            best_rail_for_p2 = initial_rail
+            best_bus_for_p2 = initial_bus
+            if two_phase and initial_rail is not None and (deadline - perf_counter()) > 2.5:
+                # Step A: Exact in-place root LP feature extraction on the complete master model
+                orig_vtypes = [(v, v.VType) for v in model.getVars() if v.VType != GRB.CONTINUOUS]
+                for v, _ in orig_vtypes:
+                    v.VType = GRB.CONTINUOUS
+                model.Params.LazyConstraints = 0
+                model.optimize()
+                x_lp = {k: float(v.X) for k, v in x.items()} if model.Status == GRB.OPTIMAL else {}
+                rc = {k: float(v.RC) for k, v in x.items()} if model.Status == GRB.OPTIMAL else {}
+                for v, vt in orig_vtypes:
+                    v.VType = vt
+                if need_cb:
+                    model.Params.LazyConstraints = 1
+                model.update()
+
+                # Step B: Offline-trained Logistic Regression inference (~1 ms)
+                keys, X_feat = build_metro_variable_features(instance, config, initial_rail, x_lp, rc)
+                active_lr = lr_model
+                if active_lr is None:
+                    # Standalone fallback when no offline pretrained bundle was supplied
+                    y_fallback = np.array([1.0 if initial_rail.get(t) == n else 0.0 for (t, n) in keys], dtype=np.float32)
+                    active_lr = VariableLikelihoodModel(epochs=150)
+                    active_lr.fit(X_feat, y_fallback)
+                probs = active_lr.predict_likelihoods(X_feat)
+                red_set = active_lr.select_reduction_set(
+                    keys, probs, config.likelihood_threshold_x, initial_rail, x_lp
+                )
+                phase_meta["phase1_fixed_vars"] = len(red_set)
+                phase_meta["phase1_total_x_vars"] = len(keys)
+                phase_meta["lr_train_loss"] = active_lr.final_loss
+
+                # Step C: Phase 1 restricted search on the SAME master model
+                if red_set:
+                    orig_ub = {k: float(x[k].UB) for k in red_set}
+                    for k in red_set:
+                        x[k].UB = 0.0
+                    _apply_warm_start(initial_rail, initial_bus)
+
+                    p1_t0 = perf_counter()
+                    p1_budget = min(config.phase1_time_limit, max(1.0, 0.15 * (deadline - p1_t0)))
+                    model.Params.TimeLimit = p1_budget
+                    model.Params.MIPFocus = 1  # Phase 1 focuses on rapid high-quality incumbent discovery
+                    model.Params.MIPGap = max(config.mip_gap, 1e-3)
+                    recording_phase1 = True
+                    if need_cb:
+                        model.optimize(benders_callback)
+                    else:
+                        model.optimize()
+                    recording_phase1 = False
+                    model.Params.MIPFocus = 0
+                    phase_meta["phase1_runtime_s"] = perf_counter() - p1_t0
+
+                    if model.SolCount:
+                        best_rail_for_p2 = {t: n for (t, n), v in x.items() if v.X > 0.5}
+                        phase_meta["phase1_incumbent_obj"] = float(model.ObjVal)
+                        if not use_bus_proj:
+                            best_bus_for_p2 = {
+                                line: [next(t for t, v in tr.items() if v.X > 0.5) for tr in trips]
+                                for line, trips in z_vars.items()
+                            }
+
+                    # Step D: Restore full original binary domain, reset stale Phase-1 solver state,
+                    # and promote Phase-1 global cuts as Lazy=1 (zero LP bloat when inactive).
+                    for k, ub_val in orig_ub.items():
+                        x[k].UB = ub_val
+                    for lhs_expr, _sense, rhs_val in phase1_global_cuts:
+                        c_tr = model.addConstr(lhs_expr >= rhs_val)
+                        c_tr.Lazy = 1
+                    phase_meta["phase1_cuts_transferred"] = len(phase1_global_cuts)
+                    model.reset(0)
+                    model.update()
+
+            # 12. Final Exact Phase on the COMPLETE Master Problem (all fixings removed)
+            _apply_warm_start(best_rail_for_p2, best_bus_for_p2)
+            model.Params.MIPGap = config.mip_gap
+            model.Params.TimeLimit = max(0.05, deadline - perf_counter())
             if need_cb:
                 model.optimize(benders_callback)
             else:
@@ -455,10 +515,7 @@ def _solve_benders_core(
             for sub in subs.values():
                 sub.dispose()
 
-        # Post-solve exactness certification for projected-bus mode:
-        # Since every added cut is globally valid, model.ObjBound is always a valid global LB.
-        # If the final incumbent still has theta_bus.X < V_bus*(R) (e.g., optimal hub_Q > 0 on
-        # congested Period C), signal the outer controller to resolve cleanly in binary-z mode.
+        # Post-solve exactness certification for projected-bus mode
         if use_bus_proj and model.SolCount:
             final_rels = {
                 int(t): max(0.0, expr.getValue())
@@ -484,7 +541,7 @@ def _solve_benders_core(
             benders_cuts=benders_cuts,
             cc_cuts=cc_cuts_added,
             bus_cuts=bus_cuts,
-            metadata={"embedded_direction": embedded_dir, "bus_projected": use_bus_proj},
+            metadata={"embedded_direction": embedded_dir, "bus_projected": use_bus_proj, **phase_meta},
         )
         if model.SolCount:
             res.rail_schedule = {t: n for (t, n), v in x.items() if v.X > 0.5}
@@ -503,7 +560,6 @@ def _solve_benders_core(
                 )
                 res.bus_schedule = bus_sol.schedules
                 res.bus_wait_cost = bus_sol.total_cost
-                # Certify exact incumbent objective & valid gap even if TimeLimit hit with hub overflow
                 true_obj = res.operating_cost + res.metro_wait_cost + res.bus_wait_cost
                 res.objective = true_obj
                 if res.lower_bound is not None and true_obj > 1e-9:
@@ -516,7 +572,7 @@ def _solve_benders_core(
                     for line, trips in z_vars.items()
                 }
                 res.bus_wait_cost = float(bu_w * bus_wait_expr.getValue())
-        return res, saved_cuts, hub_overflow_detected
+        return res, hub_overflow_detected, phase_meta
 
 
 def _extract_root_lp_features(
@@ -555,95 +611,129 @@ def _extract_root_lp_features(
         return x_lp, rc
 
 
+def train_offline_learning_bundle(
+    training_instances: Sequence[Instance],
+    config: SolveConfig,
+    solve_time_limit: float = 20.0,
+    mlp_epochs: int = 400,
+    lr_epochs: int = 400,
+) -> PretrainedLearningBundle:
+    """Offline training pipeline for Modules 1 & 2 (Appendix Table 12).
+
+    Trains:
+      1. `CandidateRankingMLP` on evaluated candidate grids of `training_instances`;
+      2. `VariableLikelihoodModel` on TRUE exact optimal solutions x^{*,a} of `training_instances`
+         paired with root-LP features and MLP initial solutions x^0.
+
+    Call once offline before solving test instances so online L-EBD incurs only ~1 ms neural
+    inference overhead (strictly matching the offline-train / online-solve design in the paper).
+    """
+    mlp = CandidateRankingMLP(epochs=mlp_epochs)
+    mlp.fit_instances(training_instances, config)
+
+    X_blocks: list[np.ndarray] = []
+    y_blocks: list[np.ndarray] = []
+    ebd_cfg = SolveConfig.ebd(
+        max_cars=config.max_cars,
+        holding=config.holding,
+        weights=config.weights,
+        use_mean_walking=config.use_mean_walking,
+        time_limit=solve_time_limit,
+        threads=config.threads,
+        seed=config.seed,
+    )
+    for tr_inst in training_instances:
+        opt_res = solve_benders(tr_inst, ebd_cfg)
+        opt_rail = opt_res.rail_schedule
+        mlp_sum = select_initial_solution_fast(tr_inst, config, mlp, top_k=6)
+        x_lp, rc = _extract_root_lp_features(tr_inst, config)
+        keys, X_tr = build_metro_variable_features(tr_inst, config, mlp_sum.best_candidate.rail_schedule, x_lp, rc)
+        y_tr = np.array([1.0 if opt_rail.get(t) == n else 0.0 for (t, n) in keys], dtype=np.float32)
+        X_blocks.append(X_tr)
+        y_blocks.append(y_tr)
+
+    lr_model = VariableLikelihoodModel(epochs=lr_epochs)
+    lr_model.fit(np.concatenate(X_blocks, axis=0), np.concatenate(y_blocks, axis=0))
+
+    return PretrainedLearningBundle(
+        mlp=mlp,
+        lr_model=lr_model,
+        trained_on=tuple(i.code for i in training_instances),
+    )
+
+
 def solve_benders(
     instance: Instance,
     config: SolveConfig,
     training_instances: Sequence[Instance] | None = None,
+    learning_bundle: PretrainedLearningBundle | None = None,
 ) -> SolveResult:
     """Solve an MCTH instance with the configured Branch-and-Benders-Cut algorithm.
 
-    Orchestrates:
-      - Optional Phase 0 (Section 4.3.2): PyTorch MLP initial feasible solution UB^0;
-      - Optional Phase 1 (Section 4.3.3): Logistic regression restricted MP collecting
-        globally valid Benders cuts and improved incumbents;
-      - Final Exact Phase: Complete MP solved to proven optimality (with automatic exact
-        fallback to binary-z mode if hub passenger overflow triggers during bus projection).
+    Parameters
+    ----------
+    instance : Instance
+        Target MCTH problem instance.
+    config : SolveConfig
+        Modular solver configuration.
+    training_instances : sequence of Instance, optional
+        Offline training instances used if `learning_bundle` is not pre-supplied.
+    learning_bundle : PretrainedLearningBundle, optional
+        Offline-trained MLP + Logistic Regression bundle produced by
+        `train_offline_learning_bundle()`. Enables true millisecond online inference.
     """
     t_total = perf_counter()
     deadline = t_total + config.time_limit
 
     initial_rail: dict[int, int] | None = None
+    initial_bus: dict[str, list[int]] | None = None
     extra_meta: dict = {}
+    active_lr: VariableLikelihoodModel | None = learning_bundle.lr_model if learning_bundle is not None else None
 
-    # Phase 0: MLP-based initial feasible solution (Section 4.3.2)
+    # Phase 0: MLP-based initial feasible solution (fast top-K online inference if pretrained)
     if config.use_mlp_init:
-        mlp_summary = train_and_select_initial_solution(
-            instance, config, training_instances=training_instances
-        )
+        t_p0 = perf_counter()
+        if learning_bundle is not None:
+            mlp_summary = select_initial_solution_fast(instance, config, learning_bundle.mlp, top_k=6)
+        else:
+            mlp_summary = train_and_select_initial_solution(
+                instance, config, training_instances=training_instances
+            )
         initial_rail = mlp_summary.best_candidate.rail_schedule
+        initial_bus = mlp_summary.best_candidate.bus_schedule
         extra_meta["mlp_initial_ub"] = mlp_summary.best_candidate.total_cost
         extra_meta["mlp_train_loss"] = mlp_summary.train_loss_final
+        extra_meta["mlp_candidates_evaluated"] = mlp_summary.candidates_evaluated
+        extra_meta["mlp_total_candidates"] = mlp_summary.total_candidates
+        extra_meta["phase0_runtime_s"] = perf_counter() - t_p0
 
-    # Phase 1: Likelihood-based restricted search (Section 4.3.3)
-    phase1_cuts: list = []
-    if config.use_likelihood_reduction and initial_rail is not None:
-        x_lp, rc = _extract_root_lp_features(instance, config)
-        keys, X_feat = build_metro_variable_features(instance, config, initial_rail, x_lp, rc)
-        y_label = np.array([1.0 if initial_rail.get(t) == n else 0.0 for (t, n) in keys], dtype=np.float32)
-
-        lr_model = VariableLikelihoodModel()
-        lr_loss = lr_model.fit(X_feat, y_label)
-        probs = lr_model.predict_likelihoods(X_feat)
-        red_set = lr_model.select_reduction_set(
-            keys, probs, config.likelihood_threshold_x, initial_rail, x_lp
-        )
-        extra_meta["phase1_fixed_vars"] = len(red_set)
-        extra_meta["phase1_total_x_vars"] = len(keys)
-        extra_meta["lr_train_loss"] = lr_loss
-
-        p1_budget = min(config.phase1_time_limit, max(1.0, 0.25 * (deadline - perf_counter())))
-        p1_res, p1_cuts, p1_ov = _solve_benders_core(
-            instance,
-            config,
-            project_bus=config.use_conditional_bus_projection,
-            initial_rail=initial_rail,
-            phase1_cuts=[],
-            fixed_zero_x=red_set,
-            time_budget=p1_budget,
-            record_cuts=True,
-        )
-        phase1_cuts = p1_cuts
-        if p1_res.rail_schedule and not p1_ov:
-            initial_rail = p1_res.rail_schedule
-        extra_meta["phase1_cuts_transferred"] = len(phase1_cuts)
-        extra_meta["phase1_runtime_s"] = p1_res.runtime_s
-
-    # Phase 2 (or Single-Phase): Exact search on the COMPLETE Master Problem
+    # Single-Model Zero-Rebuild Two-Phase (if likelihood reduction enabled) or Single-Phase Exact
     rem_time = max(1.0, deadline - perf_counter())
-    res, _cuts, hub_ov = _solve_benders_core(
+    res, hub_ov, p_meta = _solve_benders_core(
         instance,
         config,
         project_bus=config.use_conditional_bus_projection,
         initial_rail=initial_rail,
-        phase1_cuts=phase1_cuts,
-        fixed_zero_x=None,
+        initial_bus=initial_bus,
         time_budget=rem_time,
-        record_cuts=False,
+        lr_model=active_lr,
+        two_phase=config.use_likelihood_reduction,
     )
+    extra_meta.update(p_meta)
 
     # Certified exactness fallback: if incoming hub overflow occurred during bus projection
     # (e.g., congested Period C) and meaningful time remains, cleanly solve with binary z.
     if hub_ov and (deadline - perf_counter()) > 2.0:
         rem_time = deadline - perf_counter()
-        res_fb, _cuts, _ = _solve_benders_core(
+        res_fb, _, _ = _solve_benders_core(
             instance,
             config,
             project_bus=False,
-            initial_rail=initial_rail,
-            phase1_cuts=phase1_cuts,
-            fixed_zero_x=None,
+            initial_rail=res.rail_schedule or initial_rail,
+            initial_bus=res.bus_schedule or initial_bus,
             time_budget=rem_time,
-            record_cuts=False,
+            lr_model=None,
+            two_phase=False,
         )
         if res_fb.objective is not None or res.objective is None:
             res = res_fb

@@ -192,7 +192,7 @@ class SolveConfig:
     use_likelihood_reduction: bool = False
 
     # Learning & two-phase budgets (Section 4.3.2 & 4.3.3)
-    phase1_time_limit: float = 10.0
+    phase1_time_limit: float = 2.0
     likelihood_threshold_x: float = 0.15
     likelihood_threshold_z: float = 0.15
 

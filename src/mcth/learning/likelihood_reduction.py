@@ -1,25 +1,33 @@
-"""Section 4.3.3 & Appendix Table 12: Likelihood-Based Master Variable Reduction.
+"""Section 4.3.3 & Appendix Table 12: Offline-Trained Likelihood-Based Variable Reduction.
 
 Implements the variable-likelihood logistic regression model and safe reduction rules:
   - Features g_{nt}^{x,eps} (Eq. eq:lr-metro-features):
-      [x_nt^0, x_bar_nt^LP, rank(reduced_cost), local_demand_window, n*C, c_n^M, H, F, P]
+      [x_nt^0, x_bar_nt^LP, y_bar_t^LP, rank(reduced_cost), local_demand_window,
+       n*C, c_n^M, H, F, P, is_terminal]
   - Model      : PyTorch weighted logistic regression (AdamW, lr=0.003, wd=0.001, 400 epochs,
                  grad_clip=5.0, seed=20261016 — matching Appendix Table tab:learning_settings)
-  - Reduction  : Fixes variables with predicted likelihood L_{nt}^x < chi_x to zero during
-                 Phase 1, while ALWAYS retaining the highest-likelihood composition n_t^max
-                 at each minute (Eq. eq:mandatory-options-revised) and preserving the
-                 initial feasible solution x^0.
-  - Exactness  : All fixings are removed in Phase 2 while retaining all globally valid
-                 Benders cuts and incumbents discovered in Phase 1.
+  - Training   : Trained OFFLINE on exact optimal solutions (x^{*,a}) of training instances,
+                 then executed in ~1 ms at online solve time without retraining.
+  - Reduction  : Fixes low-likelihood variables (L_{nt}^x < chi_x) to zero during Phase 1,
+                 while ALWAYS retaining the highest-likelihood composition n_t^max at every
+                 minute (Eq. eq:mandatory-options-revised), every variable active in x^0,
+                 and every variable with positive root LP value.
+  - Exactness  : Phase 2 restores all original variable bounds inside the SAME master model
+                 while retaining every globally valid Benders & bus cut from Phase 1.
 """
 
 from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Sequence
 
 import numpy as np
 import torch
 import torch.nn as nn
 
 from mcth.data import Instance, SolveConfig, train_operating_cost
+from mcth.learning.mlp_initializer import CandidateRankingMLP
 
 
 def build_metro_variable_features(
@@ -29,7 +37,7 @@ def build_metro_variable_features(
     x_lp: dict[tuple[int, int], float],
     reduced_costs: dict[tuple[int, int], float],
 ) -> tuple[list[tuple[int, int]], np.ndarray]:
-    """Construct feature matrix for all metro composition variables x_{t, n} (Eq. eq:lr-metro-features)."""
+    """Construct feature matrix for all metro composition variables x_{t, n}."""
     H = instance.horizon
     gap = instance.rail_minimum_gap
     cap = instance.rail_car_capacity
@@ -43,9 +51,10 @@ def build_metro_variable_features(
     )
     max_cost = train_operating_cost(config.max_cars, cap)
 
+    y_lp = {t: sum(float(x_lp.get((t, n), 0.0)) for n in range(1, config.max_cars + 1)) for t in range(H)}
+
     keys = [(t, n) for t in range(H) for n in range(1, config.max_cars + 1)]
     rc_vals = np.array([reduced_costs.get(k, 0.0) for k in keys], dtype=np.float64)
-    # Percentile rank of reduced cost (smaller reduced cost -> more attractive -> rank closer to 0)
     ranks = np.argsort(np.argsort(rc_vals)) / max(1.0, float(len(keys) - 1))
 
     rows = []
@@ -58,6 +67,7 @@ def build_metro_variable_features(
             [
                 in_x0,
                 lp_v,
+                y_lp[t],
                 rc_rank,
                 win_d,
                 (n * cap) / float(config.max_cars * cap),
@@ -72,7 +82,7 @@ def build_metro_variable_features(
 
 
 class VariableLikelihoodModel:
-    """Weighted Logistic Regression estimating P(x_{nt}^* = 1 | g_{nt}^{x,eps})."""
+    """Offline-trained weighted Logistic Regression estimating P(x_{nt}^* = 1 | g_{nt}^{x,eps})."""
 
     def __init__(
         self,
@@ -91,6 +101,7 @@ class VariableLikelihoodModel:
         self.linear: nn.Linear | None = None
         self.feat_mean: np.ndarray | None = None
         self.feat_std: np.ndarray | None = None
+        self.final_loss: float = 0.0
 
     def fit(self, X: np.ndarray, y: np.ndarray) -> float:
         """Fit weighted binary cross-entropy logistic regression (Appendix Table 12)."""
@@ -122,6 +133,7 @@ class VariableLikelihoodModel:
             final_loss = float(loss.item())
 
         self.linear.eval()
+        self.final_loss = final_loss
         return final_loss
 
     def predict_likelihoods(self, X: np.ndarray) -> np.ndarray:
@@ -162,3 +174,52 @@ class VariableLikelihoodModel:
             if float(prob) < threshold:
                 reduction.add((t, n))
         return reduction
+
+    def state_payload(self) -> dict[str, Any]:
+        assert self.linear is not None and self.feat_mean is not None and self.feat_std is not None
+        return {
+            "in_dim": int(self.feat_mean.shape[0]),
+            "state_dict": self.linear.state_dict(),
+            "feat_mean": self.feat_mean,
+            "feat_std": self.feat_std,
+            "final_loss": self.final_loss,
+        }
+
+    @classmethod
+    def from_payload(cls, payload: dict[str, Any]) -> "VariableLikelihoodModel":
+        obj = cls()
+        obj.linear = nn.Linear(int(payload["in_dim"]), 1)
+        obj.linear.load_state_dict(payload["state_dict"])
+        obj.linear.eval()
+        obj.feat_mean = np.asarray(payload["feat_mean"], dtype=np.float32)
+        obj.feat_std = np.asarray(payload["feat_std"], dtype=np.float32)
+        obj.final_loss = float(payload.get("final_loss", 0.0))
+        return obj
+
+
+@dataclass
+class PretrainedLearningBundle:
+    """Container holding offline-trained MLP (Module 1) and Logistic Regression (Module 2)."""
+
+    mlp: CandidateRankingMLP
+    lr_model: VariableLikelihoodModel
+    trained_on: tuple[str, ...] = ()
+
+    def save(self, path: str | Path) -> None:
+        torch.save(
+            {
+                "mlp": self.mlp.state_payload(),
+                "lr_model": self.lr_model.state_payload(),
+                "trained_on": list(self.trained_on),
+            },
+            Path(path),
+        )
+
+    @classmethod
+    def load(cls, path: str | Path) -> "PretrainedLearningBundle":
+        raw = torch.load(Path(path), map_location="cpu", weights_only=False)
+        return cls(
+            mlp=CandidateRankingMLP.from_payload(raw["mlp"]),
+            lr_model=VariableLikelihoodModel.from_payload(raw["lr_model"]),
+            trained_on=tuple(raw.get("trained_on", ())),
+        )

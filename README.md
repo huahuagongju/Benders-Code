@@ -178,6 +178,15 @@ All results below were obtained directly by running the commands above on a stan
 | **`60-3-B`** | `TIME_LIMIT` (Gap `0.49%`, 12,499 nodes) | **`10.05s OPTIMAL` (Gap `0.00%`, 536 nodes, 27 cuts)** | **> 4.5× (vs 3h: > 1,000×)** | **OK** |
 | **`60-4-A`** | `TIME_LIMIT` (Gap `0.10%`, 6,855 nodes) | **`15.77s OPTIMAL` (Gap `0.01%`, 326 nodes, 5 cuts)** | **> 2.9× (vs 3h: > 680×)** | **OK** |
 
+### Impact of Learning Modules — Offline-Trained `L-EBD` (`examples/04_learning_twophase_demo.py`, 30s)
+*Trained offline strictly on disjoint 30-minute instances (`30-3-B`, `30-5-A`; zero data leakage) and evaluated online on 60-minute instances (Phase-0 MLP evaluates only 6–10 of 90 candidates in ~0.2–0.3s; Phase-1 Logistic Regression fixes 47%–65% of binary `x` variables inside the same model with zero rebuild):*
+
+| Test Instance | `EBD` (No Learning) | **`L-EBD` (Offline MLP Init)** | **`L-EBD` (Full Zero-Rebuild Two-Phase)** | Independent Check |
+| :--- | :--- | :--- | :--- | :---: |
+| **`60-4-A`** | `19.26s OPTIMAL` (326 nodes) | **`14.50s OPTIMAL` (160 nodes, -25% time, -51% nodes)** | `24.27s OPTIMAL` (302 nodes, 213/360 fixed) | **OK** |
+| **`60-3-A`** (30s) | `Gap 1.17%` (`LB = 53,815.6`) | **`Gap 0.86%` (`LB = 53,983.5`, -26% gap)** | `Gap 1.17%` (169/360 fixed, 5 cuts transferred) | **OK** |
+| **`60-3-B`** | `14.39s OPTIMAL` (580 nodes) | `15.94s OPTIMAL` (`p0 = 0.18s`, 6/90 eval) | `17.78s OPTIMAL` (233/360 fixed, 4 cuts transferred) | **OK** |
+
 ---
 
 ## License

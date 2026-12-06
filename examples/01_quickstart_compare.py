@@ -14,7 +14,7 @@ Every returned solution is independently verified by `validate_solution()`.
 from pathlib import Path
 
 from mcth import SolveConfig, load_instance, validate_solution
-from mcth.decomposition import solve_benders
+from mcth.decomposition import solve_benders, train_offline_learning_bundle
 from mcth.models import solve_monolithic
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,13 +24,17 @@ def main() -> None:
     inst = load_instance(ROOT / "data" / "instances" / "30-3-A.json")
     print(f"=== MCTH Quickstart Algorithmic Comparison on {inst.code} ===\n")
 
+    # Offline training on strictly disjoint instances (zero data leakage)
+    train_insts = [load_instance(ROOT / "data" / "instances" / f"{c}.json") for c in ("30-3-B", "30-5-A")]
+    bundle = train_offline_learning_bundle(train_insts, SolveConfig.l_ebd(), solve_time_limit=15.0)
+
     configs = [
         ("Base-Gurobi (QF)", None, SolveConfig(time_limit=30.0)),
         ("Base-BD", "benders", SolveConfig.base_bd(time_limit=20.0)),
         ("Base-BD + HeavyDir", "benders", SolveConfig.base_bd(embed_heavy_direction=True, time_limit=20.0)),
         ("Base-BD + FirstSeg", "benders", SolveConfig.base_bd(use_first_segment_strengthening=True, time_limit=20.0)),
         ("EBD (Exact Full)", "benders", SolveConfig.ebd(time_limit=30.0)),
-        ("L-EBD (Two-Phase)", "benders", SolveConfig.l_ebd(time_limit=30.0, phase1_time_limit=5.0)),
+        ("L-EBD (Two-Phase)", "l_ebd", SolveConfig.l_ebd(time_limit=30.0, phase1_time_limit=2.0)),
     ]
 
     header = f"{'Method':22s} | {'Status':10s} | {'Objective':>10s} | {'LB':>10s} | {'Gap':>7s} | {'Time(s)':>7s} | {'Valid':>5s}"
@@ -40,6 +44,8 @@ def main() -> None:
     for label, kind, cfg in configs:
         if kind is None:
             res = solve_monolithic(inst, cfg, formulation="queue_flow")
+        elif kind == "l_ebd":
+            res = solve_benders(inst, cfg, learning_bundle=bundle)
         else:
             res = solve_benders(inst, cfg)
         valid_str = "--"
